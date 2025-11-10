@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8" />
+<title>Tier List Maker</title>
+<style>
+  :root{--bg:#222;--panel:#333;--muted:#aaa}
+  html,body{height:100%;}
+  body { font-family: Inter, system-ui, Arial, sans-serif; background:var(--bg); color:#fff; margin:0; padding:0; }
+  #app{padding:12px; max-width:1200px; margin:0 auto}
+  #controls { display:flex; gap:10px; align-items:center; padding-bottom:10px; }
+  input[type=file]{background:#111; color:#fff; padding:6px; border-radius:6px}
+  button { padding:8px 10px; cursor:pointer; border-radius:6px; border:none }
+  #wrap{background:transparent}
+  #tiers { display:flex; flex-direction:column; gap:10px; }
+  .tier-row { display:flex; align-items:flex-start; gap:8px; }
+  .tier-label { width:120px; padding:8px; font-weight:700; color:#fff; text-align:center; border-radius:6px; user-select:text }
+  .tier-items { flex:1; display:flex; flex-wrap:wrap; gap:8px; background:var(--panel); min-height:80px; padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.04); position:relative; }
+  #pool { margin-top:12px; background:#111; border:1px solid rgba(255,255,255,0.03); padding:10px; min-height:100px; display:flex; flex-wrap:wrap; gap:8px; border-radius:8px }
+  .item{width:66px;height:66px;border-radius:6px;overflow:hidden; display:flex; align-items:center; justify-content:center; background:#000}
+  .item img{width:100%;height:100%;object-fit:cover;display:block;cursor:grab}
+  .delete-tier{background:#b33;color:#fff;padding:6px 8px;border-radius:6px;border:none}
+  .tier-controls{display:flex;flex-direction:column;gap:6px}
+  .row-button{background:transparent;border-radius:6px;padding:6px 8px;border:1px solid rgba(255,255,255,0.04);cursor:pointer}
+  .controls-right{margin-left:auto}
+  .save-bubble{position:fixed;right:18px;bottom:18px;padding:8px 12px;border-radius:8px;color:#000;font-weight:700;display:none}
+  /* drop indicator */
+  #dropIndicator{
+    position:fixed;
+    width:4px;
+    background:rgba(60,140,255,0.95);
+    top:0;
+    left:0;
+    height:0;
+    border-radius:2px;
+    display:none;
+    pointer-events:none;
+    z-index:9999;
+    box-shadow:0 0 6px rgba(60,140,255,0.15);
+  }
+
+  /* small screens */
+  @media (max-width:700px){ .tier-label{width:90px;font-size:14px} }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="controls">
+    <input id="upload" type="file" accept="image/*" multiple />
+    <button id="addTier">+ Add Tier</button>
+    <button id="saveNow">Save Now</button>
+    <button id="savePng">Save as PNG</button>
+    <button id="resetBtn">Reset Images to Pool</button>
+    <button id="clearBtn">Clear All Images</button>
+    <div style="margin-left:auto;color:var(--muted);font-size:13px">Auto-save: on</div>
+  </div>
+
+  <div id="wrap">
+    <div id="tiers"></div>
+    <div id="pool" aria-label="image-pool"></div>
+  </div>
+</div>
+
+<div id="saveBubble" class="save-bubble">Saved</div>
+<div id="dropIndicator"></div>
+
+<script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
+<script>
+/*
+  Tier List with IndexedDB image persistence
+  - Metadata (tiers, rows, pool) in localStorage (META_KEY)
+  - Images stored as blobs in IndexedDB 'tierlist-db' / objectStore 'images'
+  - Images loaded from IDB on startup and restored to their places
+*/
+
+let tiers = ['S','A','B','C','D'];
+const colors = ['#ff6b6b','#ffa94d','#ffd93d','#6BCB77','#4d96ff','#b56bff','#6bfff1','#ff7ab6'];
+
+// imagesMap: id -> { src: objectURL or dataURL }
+let imagesMap = {};
+
+function genId(){ return 'i'+Date.now().toString(36)+'_'+Math.floor(Math.random()*10000) }
+
+const META_KEY = 'tierlist_meta_v3';
+const IDB_NAME = 'tierlist-db';
+const IDB_STORE = 'images';
+const IDB_VERSION = 1;
+
+// ---------- IndexedDB helpers ----------
+function openDB(){
+  if(window.__tierDB) return Promise.resolve(window.__tierDB);
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = (ev) => {
+      const db = ev.target.result;
+      if(!db.objectStoreNames.contains(IDB_STORE)){
+        db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = (ev) => {
+      window.__tierDB = ev.target.result;
+      resolve(window.__tierDB);
+    };
+    req.onerror = (ev) => reject(req.error);
+  });
+}
+
+function putImageToDB(id, blob, meta = {}){
+  return openDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.put({ id, blob, meta });
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+function getImageFromDB(id){
+  return openDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.get(id);
+    req.onsuccess = () => {
+      const result = req.result;
+      resolve(result ? result.blob : null);
+    };
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+function deleteImageFromDB(id){
+  return openDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.delete(id);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+function clearImagesStore(){
+  return openDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const req = store.clear();
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+// ---------- UI helpers ----------
+function flashSaved(msg = 'Saved', ok = true){
+  const el = document.getElementById('saveBubble');
+  if(!el) return;
+  el.textContent = msg;
+  el.style.background = ok ? '#0b0' : '#b33';
+  el.style.color = '#000';
+  el.style.display = 'block';
+  clearTimeout(window.__saveBubbleTimer);
+  window.__saveBubbleTimer = setTimeout(()=> el.style.display='none', 1100);
+}
+
+// Save only metadata (no images)
+function save(showBubble=false){
+  try{
+    const data = { tiers: tiers.slice(), rows: [], pool: [] };
+    document.querySelectorAll('.tier-items').forEach(itemsEl=>{
+      const ids = [...itemsEl.querySelectorAll('.item')].map(d=>d.dataset.id);
+      data.rows.push(ids);
+    });
+    data.pool = [...document.querySelectorAll('#pool .item')].map(d=>d.dataset.id);
+    localStorage.setItem(META_KEY, JSON.stringify(data));
+    if(showBubble) flashSaved('Saved', true);
+    return true;
+  }catch(e){
+    console.error('save failed', e);
+    if(showBubble) flashSaved('Save failed', false);
+    return false;
+  }
+}
+
+function loadMeta(){
+  const raw = localStorage.getItem(META_KEY);
+  if(!raw) return null;
+  try{ return JSON.parse(raw); } catch(e){ return null; }
+}
+
+// ---------- Drag/drop and DOM ----------
+const dropIndicator = document.getElementById('dropIndicator');
+function showIndicatorAtAbs(left, top, height){
+  dropIndicator.style.left = Math.round(left) + 'px';
+  dropIndicator.style.top = Math.round(top) + 'px';
+  dropIndicator.style.height = Math.round(height) + 'px';
+  dropIndicator.style.display = 'block';
+}
+function hideIndicator(){ dropIndicator.style.display = 'none'; }
+
+let __draggedId = null;
+
+function createItemElement(id, src, container){
+  const existing = document.querySelector(`[data-id="${id}"]`);
+  if(existing){ container.appendChild(existing); save(); return existing; }
+
+  const d = document.createElement('div'); d.className='item'; d.dataset.id = id;
+  const img = document.createElement('img'); img.draggable = true; img.src = src;
+
+  img.addEventListener('dragstart', e => {
+    try{
+      e.dataTransfer.setData('text/plain', id);
+      e.dataTransfer.setDragImage(img, img.width/2 || 30, img.height/2 || 30);
+    }catch(_){
+      try{ e.dataTransfer.setData('text/plain', id); }catch(__){}
+    }
+    setTimeout(()=>{ img.style.visibility = 'hidden'; }, 0);
+    save();
+    __draggedId = id;
+  });
+
+  img.addEventListener('dragend', e => {
+    img.style.visibility = '';
+    __draggedId = null;
+    hideIndicator();
+    setTimeout(()=> save(), 40);
+  });
+
+  d.appendChild(img);
+  container.appendChild(d);
+  save();
+  return d;
+}
+
+// Use object URLs for uploads (lightweight, stored in IDB as blobs)
+function addNewImagesFromFiles(files){
+  const pool = document.getElementById('pool');
+  Array.from(files).forEach(file=>{
+    const id = genId();
+    // store blob in IDB, create objectURL for immediate display
+    putImageToDB(id, file).catch(err=> console.warn('IDB put failed', err));
+    const url = URL.createObjectURL(file);
+    imagesMap[id] = { src: url, stored: true };
+    createItemElement(id, url, pool);
+  });
+}
+
+// ---------- Tier movement ----------
+function moveTierUp(i){
+  if(i<=0) return;
+  [tiers[i-1], tiers[i]] = [tiers[i], tiers[i-1]];
+  // swap DOM rows for immediate effect
+  const tiersEl = document.getElementById('tiers');
+  const rows = Array.from(tiersEl.querySelectorAll('.tier-row'));
+  if(rows.length > i){
+    const a = rows[i-1];
+    const b = rows[i];
+    tiersEl.insertBefore(b, a);
+  }
+  render(); save();
+}
+function moveTierDown(i){
+  if(i >= tiers.length-1) return;
+  [tiers[i+1], tiers[i]] = [tiers[i], tiers[i+1]];
+  const tiersEl = document.getElementById('tiers');
+  const rows = Array.from(tiersEl.querySelectorAll('.tier-row'));
+  if(rows.length > i+1){
+    const a = rows[i];
+    const b = rows[i+1];
+    tiersEl.insertBefore(b, a);
+  }
+  render(); save();
+}
+
+// ---------- Render UI (preserve .item nodes) ----------
+function render(){
+  const tiersEl = document.getElementById('tiers');
+
+  const nodesById = {};
+  document.querySelectorAll('.item').forEach(el=>{
+    nodesById[el.dataset.id] = el;
+  });
+
+  const prevRowIds = [...document.querySelectorAll('.tier-items')].map(itemsEl=> [...itemsEl.querySelectorAll('.item')].map(d=>d.dataset.id));
+  const prevPoolIds = [...document.querySelectorAll('#pool .item')].map(d=>d.dataset.id);
+
+  tiersEl.innerHTML = '';
+  tiers.forEach((label,i)=>{
+    const row = document.createElement('div'); row.className = 'tier-row';
+
+    const lab = document.createElement('div'); lab.className = 'tier-label';
+    lab.contentEditable = true; lab.textContent = label; lab.style.background = colors[i % colors.length];
+    lab.addEventListener('blur', ()=>{ tiers[i] = lab.textContent.trim() || 'Unnamed'; save(); });
+
+    const items = document.createElement('div'); items.className = 'tier-items';
+
+    const controls = document.createElement('div'); controls.className = 'tier-controls';
+    const up = document.createElement('button'); up.className = 'row-button'; up.innerHTML='▲';
+    const down = document.createElement('button'); down.className = 'row-button'; down.innerHTML='▼';
+    up.addEventListener('click', ()=> moveTierUp(i) );
+    down.addEventListener('click', ()=> moveTierDown(i) );
+
+    const del = document.createElement('button'); del.className = 'delete-tier'; del.textContent = 'Delete';
+    del.addEventListener('click', ()=>{
+      const pool = document.getElementById('pool');
+      [...items.querySelectorAll('.item')].forEach(it=> pool.appendChild(it));
+      tiers.splice(i,1);
+      render();
+      save();
+    });
+
+    controls.appendChild(up); controls.appendChild(down); controls.appendChild(del);
+
+    row.appendChild(lab);
+    row.appendChild(items);
+    row.appendChild(controls);
+    tiersEl.appendChild(row);
+
+    // drag handlers
+    items._candidateBefore = null;
+
+    items.addEventListener('dragover', e=>{
+      e.preventDefault();
+      const children = Array.from(items.querySelectorAll('.item'));
+      const rect = items.getBoundingClientRect();
+
+      if(children.length === 0){
+        items._candidateBefore = null;
+        const left = rect.left + 8;
+        showIndicatorAtAbs(left - 2, rect.top + 8, rect.height - 16);
+        return;
+      }
+
+      let insertBefore = null;
+      for(let ch of children){
+        const cr = ch.getBoundingClientRect();
+        const mid = (cr.left + cr.right) / 2;
+        if(e.clientX < mid){
+          insertBefore = ch;
+          break;
+        }
+      }
+      items._candidateBefore = insertBefore;
+
+      let indicatorX;
+      if(insertBefore){
+        indicatorX = insertBefore.getBoundingClientRect().left;
+      } else {
+        const last = children[children.length - 1];
+        indicatorX = last.getBoundingClientRect().right;
+      }
+      showIndicatorAtAbs(indicatorX - 2, rect.top + 8, rect.height - 16);
+    });
+
+    items.addEventListener('dragleave', e=>{
+      const related = e.relatedTarget;
+      if(!related || !items.contains(related)) hideIndicator();
+    });
+
+    items.addEventListener('drop', e=>{
+      e.preventDefault();
+      hideIndicator();
+      const id = e.dataTransfer && e.dataTransfer.getData ? e.dataTransfer.getData('text/plain') : __draggedId;
+      if(!id) return;
+      const info = imagesMap[id];
+      // If the image was previously saved as blob in IDB but not currently in imagesMap,
+      // try to load it from IDB (this can happen during initial load)
+      if(!info || !info.src){
+        // attempt to fetch blob from IDB and create element
+        getImageFromDB(id).then(blob=>{
+          if(!blob) return;
+          const url = URL.createObjectURL(blob);
+          imagesMap[id] = { src: url, stored: true };
+          createItemElement(id, url, items);
+        }).catch(()=>{});
+        return;
+      }
+      const draggedEl = document.querySelector(`[data-id="${id}"]`);
+      const before = items._candidateBefore;
+      if(draggedEl){
+        if(draggedEl.parentElement === items && (before === draggedEl || before === draggedEl.nextSibling)) return;
+        items.insertBefore(draggedEl, before);
+      } else {
+        createItemElement(id, info.src, items);
+      }
+      save();
+    });
+
+    // reattach previous nodes
+    if(Array.isArray(prevRowIds[i])){
+      prevRowIds[i].forEach(id=>{
+        const node = nodesById[id];
+        if(node) items.appendChild(node);
+      });
+    }
+  });
+
+  // reattach pool
+  const pool = document.getElementById('pool');
+  prevPoolIds.forEach(id=>{
+    const node = nodesById[id];
+    if(node) pool.appendChild(node);
+  });
+
+  // leftovers -> pool
+  Object.keys(nodesById).forEach(id=>{
+    const node = nodesById[id];
+    if(!node) return;
+    if(!node.closest('.tier-items') && !node.closest('#pool')) pool.appendChild(node);
+  });
+}
+
+// ---------- Pool drop ----------
+const poolEl = document.getElementById('pool');
+poolEl.addEventListener('dragover', e=>e.preventDefault());
+poolEl.addEventListener('drop', e=>{
+  e.preventDefault();
+  hideIndicator();
+  const id = e.dataTransfer && e.dataTransfer.getData ? e.dataTransfer.getData('text/plain') : __draggedId;
+  if(!id) return;
+  const info = imagesMap[id];
+  if(info && info.src){
+    createItemElement(id, info.src, poolEl);
+  } else {
+    // attempt to load from IDB if not in memory
+    getImageFromDB(id).then(blob=>{
+      if(!blob) return;
+      const url = URL.createObjectURL(blob);
+      imagesMap[id] = { src: url, stored: true };
+      createItemElement(id, url, poolEl);
+    }).catch(()=>{});
+  }
+});
+
+// ---------- Controls & other helpers ----------
+document.getElementById('upload').addEventListener('change', e=>{
+  addNewImagesFromFiles(e.target.files);
+  e.target.value = '';
+});
+
+document.getElementById('addTier').addEventListener('click', ()=>{
+  tiers.push('New');
+  render();
+  save();
+  requestAnimationFrame(()=>{
+    const lastLabel = document.querySelectorAll('.tier-label');
+    if(lastLabel.length) lastLabel[lastLabel.length-1].focus();
+  });
+});
+
+document.getElementById('saveNow').addEventListener('click', ()=> save(true) );
+
+function resetAllImages(){
+  const pool = document.getElementById('pool');
+  document.querySelectorAll('.tier-items').forEach(itemsEl=>{
+    [...itemsEl.querySelectorAll('.item')].forEach(it=> pool.appendChild(it));
+  });
+  save();
+}
+document.getElementById('resetBtn').addEventListener('click', ()=> resetAllImages() );
+
+function clearAllImages(){
+  if(!confirm('Delete ALL images and start fresh? This cannot be undone.')) return;
+  // clear IDB store and revoke object URLs
+  clearImagesStore().catch(err=> console.warn('Failed clearing IDB', err));
+  Object.values(imagesMap).forEach(v=>{
+    try{ if(v && v.src && v.src.startsWith('blob:')) URL.revokeObjectURL(v.src); }catch(_){}
+  });
+  imagesMap = {};
+  document.querySelectorAll('.item').forEach(it=> it.remove());
+  save();
+}
+document.getElementById('clearBtn').addEventListener('click', ()=> clearAllImages() );
+
+document.getElementById('savePng').addEventListener('click', ()=>{
+  const wrap = document.getElementById('wrap');
+  html2canvas(wrap, {useCORS:true, scale:2}).then(canvas=>{
+    const a = document.createElement('a'); a.href = canvas.toDataURL('image/png'); a.download = 'tierlist.png'; a.click();
+  });
+});
+
+// Keyboard Delete: remove item and delete blob from IDB
+document.addEventListener('keydown', e=>{
+  if(e.key === 'Delete'){
+    const focused = document.activeElement;
+    if(focused && focused.closest && focused.closest('.item')){
+      const it = focused.closest('.item');
+      const id = it.dataset.id;
+      // revoke object URL
+      const info = imagesMap[id];
+      if(info && info.src && info.src.startsWith('blob:')) try{ URL.revokeObjectURL(info.src); }catch(_){}
+      try{ delete imagesMap[id]; }catch(_){} 
+      // remove element
+      it.remove();
+      // delete blob from IDB
+      deleteImageFromDB(id).catch(()=>{});
+      save();
+    }
+  }
+});
+
+// ctrl/cmd+s => manual save (shows bubble)
+document.addEventListener('keydown', (e)=>{
+  if((e.ctrlKey||e.metaKey) && e.key.toLowerCase() === 's'){
+    e.preventDefault(); save(true);
+  }
+});
+
+// autosave hooks
+window.addEventListener('beforeunload', ()=> save() );
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState === 'hidden') save(); });
+
+// ---------- Initialization: load metadata and images from IDB ----------
+async function init(){
+  // ensure DB opened early
+  try{ await openDB(); }catch(e){ console.warn('IndexedDB not available', e); }
+
+  // render basic UI
+  render();
+
+  // load metadata
+  const meta = loadMeta();
+  if(meta && Array.isArray(meta.tiers)) tiers = meta.tiers.slice();
+  render();
+
+  // attempt to reattach items by fetching blobs from IDB for ids in meta
+  if(meta){
+    const rows = meta.rows || [];
+    for(let ri=0; ri<rows.length; ri++){
+      const ids = rows[ri]||[];
+      const itemsEl = document.querySelectorAll('.tier-items')[ri];
+      if(!itemsEl) continue;
+      for(const id of ids){
+        // if already in DOM skip
+        if(document.querySelector(`[data-id="${id}"]`)) continue;
+        try{
+          const blob = await getImageFromDB(id);
+          if(blob){
+            const url = URL.createObjectURL(blob);
+            imagesMap[id] = { src: url, stored: true };
+            createItemElement(id, url, itemsEl);
+          }
+        }catch(_){}
+      }
+    }
+    // pool
+    const poolIds = meta.pool || [];
+    const pool = document.getElementById('pool');
+    for(const id of poolIds){
+      if(document.querySelector(`[data-id="${id}"]`)) continue;
+      try{
+        const blob = await getImageFromDB(id);
+        if(blob){
+          const url = URL.createObjectURL(blob);
+          imagesMap[id] = { src: url, stored: true };
+          createItemElement(id, url, pool);
+        }
+      }catch(_){}
+    }
+  }
+}
+
+// start
+init();
+
+// small debug access
+window.__tierlist = { tiers, imagesMap, save, render };
+
+</script>
+</body>
+</html>
